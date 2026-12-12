@@ -110,12 +110,25 @@ public class LSPApplication {
         // dummyClassLoader so XposedBridge.initXResources() short-circuits instead of building its own
         // device-Resources super and re-parenting the framework loader.
         ClassLoader frameworkLoader = XposedBridge.class.getClassLoader();
-        if (frameworkLoader != null && frameworkLoader.getParent() != null) {
+        /* if (frameworkLoader != null && frameworkLoader.getParent() != null) {
             XposedBridge.dummyClassLoader = frameworkLoader.getParent();
-        }
-
+        } */
+        XposedHelpers.setObjectField(frameworkLoader, "parent", ClassLoader.getSystemClassLoader().getParent());
+        
         Startup.initXposed(false, ActivityThread.currentProcessName(), context.getApplicationInfo().dataDir, service);
         Startup.bootstrapXposed(false);
+        
+        // Sync mClassLoader, mApplication because I use ContentProvider
+        if (stubLoadedApk != null && appLoadedApk != null) {
+            ClassLoader originalCl = stubLoadedApk.getClassLoader();
+            if (originalCl != null) {
+                XposedHelpers.setObjectField(appLoadedApk, "mClassLoader", originalCl);
+            }
+            Object originalApp = XposedHelpers.getObjectField(stubLoadedApk, "mApplication");
+            if (originalApp != null) {
+                XposedHelpers.setObjectField(appLoadedApk, "mApplication", originalApp);
+            }
+        }
         // The target app's LoadedApk was built by hand (createLoadedApkWithContext) before these hooks
         // existed, so its constructor never registered it with LoadedApkTracker. Register it now so
         // createAppFactory / createOrUpdateClassLoaderLocked drive its modern + legacy package
@@ -135,7 +148,7 @@ public class LSPApplication {
         // Install signature bypass before the class loader -- and thus the app factory's <clinit> -- is
         // realized, so a signature/APK read performed from that initializer already sees the spoof.
         SigBypass.doSigBypass(context, config.optInt("sigBypassLevel"));
-
+        
         // Realize the target's class loader now that hooks, modules and signature bypass are all armed.
         // getClassLoader() -> createOrUpdateClassLoaderLocked -> createAppFactory triggers
         // onPackageLoaded (pre-<clinit>) then, on return, onPackageReady and legacy handleLoadPackage.
@@ -337,7 +350,7 @@ public class LSPApplication {
                 Log.w(TAG, "Original AppComponentFactory not found: " + originalFactory);
                 originalFactory = null;
             }
-            appInfo.appComponentFactory = originalFactory;
+            // appInfo.appComponentFactory = originalFactory;
 
             var mPackages = (Map<?, ?>) XposedHelpers.getObjectField(activityThread, "mPackages");
             mPackages.remove(appInfo.packageName);
@@ -439,7 +452,7 @@ public class LSPApplication {
         var attrs = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("r--------"));
 
         for (int i = codePaths.size() - 1; i >= 0; i--) {
-            String splitName = i == 0 ? null : appInfo.splitNames[i - 1];
+            String splitName = (i == 0 || android.os.Build.VERSION.SDK_INT < 26) ? null : appInfo.splitNames[i - 1];
             File curProfileFile = new File(profileDir, splitName == null ? "primary.prof" : splitName + ".split.prof").getAbsoluteFile();
             Log.d(TAG, "Processing " + curProfileFile.getAbsolutePath());
             try {

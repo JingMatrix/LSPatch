@@ -5,6 +5,7 @@ import org.eclipse.jgit.api.Git
 import org.eclipse.jgit.internal.storage.file.FileRepository
 import org.eclipse.jgit.storage.file.FileRepositoryBuilder
 import com.android.build.gradle.LibraryExtension
+import com.android.build.gradle.internal.tasks.L8DexDesugarLibTask
 
 plugins {
     alias(libs.plugins.agp.lib) apply false
@@ -64,7 +65,7 @@ val verName by extra("1.2")
 val coreVerCode by extra(coreCommitCount)
 val coreVerName by extra(coreLatestTag)
 val coreVerHash by extra(coreCommitHash)
-val androidMinSdkVersion by extra(28)
+val androidMinSdkVersion by extra(24)
 val androidTargetSdkVersion by extra(36)
 val androidCompileSdkVersion by extra(37)
 val androidCompileNdkVersion by extra("29.0.13113456")
@@ -159,6 +160,7 @@ fun Project.configureBaseExtension() {
         compileOptions {
             targetCompatibility(androidTargetCompatibility)
             sourceCompatibility(androidSourceCompatibility)
+            isCoreLibraryDesugaringEnabled = true
         }
 
         buildTypes {
@@ -257,6 +259,18 @@ fun Project.configureBaseExtension() {
 }
 
 subprojects {
+    tasks.withType<com.android.build.gradle.internal.tasks.L8DexDesugarLibTask>().configureEach {
+        keepRulesConfigurations.addAll(
+            listOf(            
+                "-dontoptimize",
+                "-dontobfuscate",
+                "-keep class j$.nio.** { *; }",
+                "-keep class j$.io.** { *; }",
+                "-keep class j$.lang.reflect.Executable { *; }",
+                "-dontwarn **"
+            )
+        )
+    }
     // :apkzlib is vendored Google code (com.android.tools.build.apkzlib) -- keep its upstream
     // style, don't subject it to our formatter.
     if (name != "apkzlib") {
@@ -281,10 +295,26 @@ subprojects {
             }
         }
     }
+
     plugins.withId("com.android.application") {
         configureBaseExtension()
     }
+
     plugins.withId("com.android.library") {
         configureBaseExtension()
+    }
+
+    afterEvaluate {
+        if (
+            plugins.hasPlugin("com.android.application") ||
+            plugins.hasPlugin("com.android.library")
+        ) {
+            dependencies {
+                add(
+                    "coreLibraryDesugaring",
+                    "com.android.tools:desugar_jdk_libs_nio:2.1.5"
+                )
+            }
+        }
     }
 }

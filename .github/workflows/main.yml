@@ -1,9 +1,6 @@
 name: Android CI
 
 on:
-  push:
-    branches: [ master ]
-    tags: [ "v*" ]
   pull_request:
   workflow_dispatch:
 
@@ -29,6 +26,224 @@ jobs:
         submodules: 'recursive'
         fetch-depth: 0
 
+    - name: Patch Vector
+      shell: bash
+      run: |
+          FILE="core/build.gradle.kts"
+          if [ ! -f "$FILE" ]; then
+            echo "ERROR: Cannot find $FILE"
+            exit 1
+          fi
+          python3 - "$FILE" <<'PY'
+          import re
+          import sys
+          path = sys.argv[1]
+          with open(path, "r", encoding="utf-8") as f:
+              content = f.read()
+          pattern = r'(?m)^(\s*val\s+androidMinSdkVersion\s*=\s*)\d+(\s*(?://.*)?)$'
+          updated, count = re.subn(pattern, r'\g<1>24\g<2>', content)
+          if count != 1:
+              raise SystemExit(f"ERROR: Expected exactly one androidMinSdkVersion declaration, found {count}")
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(updated)
+          print("Patched androidMinSdkVersion = 24")          
+          PY
+          grep -n 'androidMinSdkVersion' "$FILE"
+  
+    - name: Patch InMemoryDexClassLoader
+      run: |
+        python3 - <<'PY'
+        from pathlib import Path
+        for p in Path("core").rglob("*.cpp"):
+            s = p.read_text()
+            old = 'auto in_memory_cl_class = lsplant::JNI_FindClass(env, "dalvik/system/InMemoryDexClassLoader");'
+            new = 'auto in_memory_cl_class = (android_get_device_api_level() >= 26) ? lsplant::JNI_FindClass(env, "dalvik/system/InMemoryDexClassLoader") : lsplant::JNI_FindClass(env, "oldlib/dalvik/system/InMemoryDexClassLoader");'
+            old2 = 'static auto in_memory_classloader =\n        lsplant::JNI_NewGlobalRef(env, lsplant::JNI_FindClass(env, "dalvik/system/InMemoryDexClassLoader"));'
+            new2 = 'static auto in_memory_classloader =\n        lsplant::JNI_NewGlobalRef(env,\n            (android_get_device_api_level() >= 26)\n                ? lsplant::JNI_FindClass(env, "dalvik/system/InMemoryDexClassLoader")\n                : lsplant::JNI_FindClass(env, "oldlib/dalvik/system/InMemoryDexClassLoader"));'
+            changed = False
+            if old in s:
+                s = s.replace(old, new)
+                changed = True
+            if old2 in s:
+                s = s.replace(old2, new2)
+                changed = True
+            if changed and '#include <android/api-level.h>' not in s:
+                lines = s.splitlines(True)
+                out = []
+                inserted = False
+                for line in lines:
+                    out.append(line)
+                    if not inserted and line.startswith('#include '):
+                        out.append('#include <android/api-level.h>\n')
+                        inserted = True
+                if not inserted:
+                    out = ['#include <android/api-level.h>\n'] + lines
+                s = ''.join(out)
+            if changed:
+                p.write_text(s)
+                print("patched:", p)
+        PY
+
+    - name: Patch ByteBufferDexClassLoader
+      run: |
+          python3 - << 'EOF'
+          import glob
+          for stub_path in glob.glob("**/stubs/**/BaseDexClassLoader.java", recursive=True):
+              with open(stub_path, "r", encoding="utf-8") as f:
+                  stub_code = f.read()
+              if "File optimizedDirectory" not in stub_code:
+                  stub_ctor = (
+                      "    public BaseDexClassLoader(String dexPath, java.io.File optimizedDirectory, "
+                      "String librarySearchPath, ClassLoader parent) {\n"
+                      "        throw new RuntimeException(\"Stub!\");\n"
+                      "    }\n}"
+                  )
+                  stub_code = stub_code[:stub_code.rfind("}")] + stub_ctor
+                  with open(stub_path, "w", encoding="utf-8") as f:
+                      f.write(stub_code)
+                  print(f"Updated stub: {stub_path}")
+          new_java_code = """package hidden;
+
+          import android.os.Build;
+          import java.lang.reflect.Field;
+          import java.nio.ByteBuffer;
+          import dalvik.system.BaseDexClassLoader;
+
+          public class ByteBufferDexClassLoader extends BaseDexClassLoader {
+
+              public ByteBufferDexClassLoader(ByteBuffer[] dexFiles, ClassLoader parent) {
+                  super("", null, null, parent);
+                  try {
+                      BaseDexClassLoader delegate = (Build.VERSION.SDK_INT >= 26)
+                              ? new BaseDexClassLoader(dexFiles, parent)
+                              : (BaseDexClassLoader) Class.forName("oldlib.dalvik.system.BaseDexClassLoader", true, ByteBufferDexClassLoader.class.getClassLoader()).getConstructor(ByteBuffer[].class, ClassLoader.class)
+                               .newInstance(dexFiles, parent);
+                      Field pathListField = BaseDexClassLoader.class.getDeclaredField("pathList");
+                      pathListField.setAccessible(true);
+                      Object pathList = pathListField.get(delegate);
+                      Field contextField = pathList.getClass().getDeclaredField("definingContext");
+                      contextField.setAccessible(true);
+                      contextField.set(pathList, this);
+                      pathListField.set(this, pathList);
+                  } catch (Throwable e) {
+                      throw new RuntimeException("Failed to init ByteBufferDexClassLoader", e);
+                  }
+              }
+
+              public ByteBufferDexClassLoader(ByteBuffer[] dexFiles, String librarySearchPath, ClassLoader parent) {
+                  super(dexFiles, librarySearchPath, parent);
+              }
+          }
+          """
+          clean_code = "\n".join(line[10:] if line.startswith("          ") else line for line in new_java_code.splitlines()) + "\n"
+          targets = glob.glob("**/ByteBufferDexClassLoader.java", recursive=True)
+          assert targets, "Not found file ByteBufferDexClassLoader.java!"
+          for target in targets:
+              with open(target, "w", encoding="utf-8") as f:
+                  f.write(clean_code)
+              print(f"Patched successfully: {target}")
+          EOF
+
+    - name: Patch Executable
+      run: |
+          python3 -c "
+          import re, os, sys
+          changed = 0
+          for root, _, files in os.walk('.'):
+              if '.git' in root: continue
+              for fn in files:
+                  if not fn.endswith(('.cpp', '.cc', '.h', '.hpp')): continue
+                  p = os.path.join(root, fn)
+                  s = open(p, encoding='utf-8', errors='ignore').read()
+                  if 'java/lang/reflect/Executable' not in s: continue
+                  s = s.replace('java/lang/reflect/Executable', 'java/lang/reflect/Member')
+                  s = re.sub(r'\bExecutable\b', 'Member', s)
+                  open(p, 'w', encoding='utf-8').write(s)
+          for root, _, files in os.walk('.'):
+              if '.git' in root or 'core/external' in root: continue
+              for fn in files:
+                  if not fn.endswith(('.kt', '.java')): continue
+                  p = os.path.join(root, fn)
+                  s = open(p, encoding='utf-8', errors='ignore').read()
+                  o = s
+                  s = s.replace('java.lang.reflect.Executable', 'java.lang.reflect.Member')
+                  s = re.sub(r'\bExecutable\b', 'Member', s)
+                  s = re.sub(r'(\w+)\.parameterTypes', r'(\1 as java.lang.reflect.Method).parameterTypes', s)
+                  s = re.sub(r'(\w+)\.isAccessible = true', r'(\1 as java.lang.reflect.AccessibleObject).isAccessible = true', s)
+                  lines = s.split('\n')
+                  seen, out = set(), []
+                  for l in lines:
+                      if l.startswith('import ') and l in seen: continue
+                      if l.startswith('import '): seen.add(l)
+                      out.append(l)
+                  s = '\n'.join(out)
+                  if s != o:
+                      open(p, 'w', encoding='utf-8').write(s)
+                      changed += 1
+                      print(f'  patched: {p}')
+          print(f'done: {changed} files')
+          "
+
+    - name: Patch HiddenApiBridge
+      run: |
+          python3 -c "
+          import os
+          for root, _, files in os.walk('.'):
+              if '.git' in root or 'core/external' in root: continue
+              for fn in files:
+                  if not fn.endswith(('.kt', '.java')): continue
+                  p = os.path.join(root, fn)
+                  s = open(p, encoding='utf-8', errors='ignore').read()
+                  if 'Os_ioctlInt' not in s: continue
+                  s = s.replace('new Int32Ref(arg)', 'new MutableInt(arg)')
+                  if 'import java.lang.ref.Int32Ref' in s:
+                      s = s.replace('import java.lang.ref.Int32Ref', 'import java.lang.Integer')
+                  open(p, 'w', encoding='utf-8').write(s)
+                  print(f'  [IOCTL] {p}')
+          print('done')
+          "
+
+    - name: Patch VectorModuleClassLoader
+      run: |
+          python3 -c "
+          import os
+          for root, _, files in os.walk('.'):
+              if '.git' in root: continue
+              for fn in files:
+                  if fn != 'VectorModuleClassLoader.kt': continue
+                  p = os.path.join(root, fn)
+                  s = open(p, encoding='utf-8', errors='ignore').read()
+                  s = s.replace('.parallelStream()', '.stream()')
+                  open(p, 'w', encoding='utf-8').write(s)
+                  print(f'  {p}')
+          "
+
+    - name: Patch VectorStartup
+      run: |
+        python3 -c '
+        import os
+        target_file = None
+        for root, dirs, files in os.walk("."):
+            if "VectorStartup.kt" in files:
+                target_file = os.path.join(root, "VectorStartup.kt")
+                break
+        if not target_file:
+            print("VectorStartup.kt not found!")
+            exit(1)
+        print(f"Patching {target_file}...")
+        with open(target_file, "r", encoding="utf-8") as f:
+            content = f.read()
+        old_filter = '\''filter { it.name == "createOrUpdateClassLoaderLocked" }'\''
+        new_filter = '\''filter { it.name == (if (android.os.Build.VERSION.SDK_INT >= 26) "createOrUpdateClassLoaderLocked" else "getClassLoader") }'\''
+        if old_filter in content:
+            content = content.replace(old_filter, new_filter)
+            with open(target_file, "w", encoding="utf-8") as f:
+                f.write(content)
+            print("Successfully patched VectorStartup for Nougat!")
+        else:
+            print("Filter already patched or pattern mismatch.")
+        '
+           
     - name: Write key
       if: github.event_name != 'pull_request'
       run: |
@@ -99,104 +314,3 @@ jobs:
         name: symbols-${{ env.commit }}
         path: |
           patch-loader/build/symbols
-
-    # --- stable release (pushed v* tag) --------------------------------------------------------
-    #
-    # `git tag vX && git push --tags` publishes the release here from the very apk/jar this build
-    # produced — nothing is hand-uploaded, so the assets can never drift from what was built. The
-    # release is named by its tag, the notes come from CHANGELOG.md in the repo (overwritten per
-    # release), and both the release and debug outputs are attached. Bump verName before tagging.
-    - name: Publish release
-      if: ${{ success() && github.ref_type == 'tag' && startsWith(github.ref_name, 'v') }}
-      env:
-        GH_TOKEN: ${{ github.token }}
-        TAG: ${{ github.ref_name }}
-      run: |
-        set -euo pipefail
-        # `%s` argument, never the format string, so a `%` anywhere in the changelog stays literal.
-        # CHANGELOG.md is optional -- an absent one just leaves the notes as the tag header.
-        notes=$(printf '# LSPatch %s\n\n%s\n' "${TAG}" "$(cat CHANGELOG.md 2>/dev/null || true)")
-        # Collect the built assets by their real names and fail loudly if the apk or jar is missing,
-        # rather than letting a glob publish a half-empty release. Both variants are attached.
-        shopt -s nullglob
-        assets=(out/release/manager-*.apk out/release/lspatch-*.jar out/debug/manager-*.apk out/debug/lspatch-*.jar)
-        ls out/release/manager-*.apk >/dev/null 2>&1 || { echo "::error::no release manager APK built"; exit 1; }
-        ls out/release/lspatch-*.jar >/dev/null 2>&1 || { echo "::error::no release lspatch jar built"; exit 1; }
-        # Recreated rather than edited so a re-run replaces the assets instead of appending a second
-        # copy. No --cleanup-tag: the release is rebuilt, the pushed release tag is kept.
-        gh release delete "$TAG" --yes 2>/dev/null || true
-        gh release create "$TAG" \
-          --latest \
-          --title "LSPatch ${TAG}" \
-          --notes "$notes" \
-          "${assets[@]}"
-
-    # --- canary distribution (master push) -----------------------------------------------------
-    #
-    # The apk/jar are also attached to a rolling prerelease so testers can download without a GitHub
-    # account: an Actions artifact 401s an anonymous caller, a release asset does not. Marked
-    # prerelease so releases/latest keeps pointing at the last stable tag. Release commits never reach
-    # here — the job-level `if` skips their master build outright.
-    - name: Publish canary prerelease
-      if: >-
-        success() &&
-        (github.event_name == 'workflow_dispatch' ||
-         (github.event_name == 'push' && github.ref == 'refs/heads/master'))
-      env:
-        GH_TOKEN: ${{ github.token }}
-        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        COMMIT_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
-      run: |
-        set -euo pipefail
-        code=$(git rev-list HEAD --count)
-        short=$(git rev-parse --short HEAD)
-        subject=$(git log -1 --pretty=%s)
-        tag="canary-${code}"
-        notes=$(cat <<EOF
-        **${subject}**
-
-        Built from [\`${short}\`](${COMMIT_URL}) by [run ${{ github.run_id }}](${RUN_URL}).
-
-        A canary — the current state of \`master\`, tested by CI and nothing else, published as a
-        prerelease so it can be downloaded without a GitHub account.
-
-        | Build | Use it when |
-        | :-- | :-- |
-        | \`…-debug.apk\` / \`…-debug.jar\` | Chasing a bug — far more logging. |
-        | \`…-release.apk\` / \`…-release.jar\` | You just want the newest code. |
-
-        Only the five most recent canaries are kept.
-        EOF
-        )
-        # Collect the built assets by their real names and fail loudly if the apk or jar is missing,
-        # rather than letting a glob publish a canary without its manager APK. Both variants attach.
-        shopt -s nullglob
-        assets=(out/release/manager-*.apk out/release/lspatch-*.jar out/debug/manager-*.apk out/debug/lspatch-*.jar)
-        ls out/release/manager-*.apk >/dev/null 2>&1 || { echo "::error::no release manager APK built"; exit 1; }
-        ls out/release/lspatch-*.jar >/dev/null 2>&1 || { echo "::error::no release lspatch jar built"; exit 1; }
-        # Recreate rather than edit so a re-run replaces the build instead of appending assets.
-        gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
-        gh release create "$tag" \
-          --prerelease \
-          --target "${{ github.sha }}" \
-          --title "LSPatch canary ${code}" \
-          --notes "$notes" \
-          "${assets[@]}"
-
-    # Five is enough to bisect a regression; sorted by version code (commit count, monotonic), not
-    # date, which reruns and reverts can disorder.
-    - name: Keep only the five most recent canaries
-      if: >-
-        success() &&
-        (github.event_name == 'workflow_dispatch' ||
-         (github.event_name == 'push' && github.ref == 'refs/heads/master'))
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        set -euo pipefail
-        tags=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^canary-' || true)
-        [ -n "$tags" ] || exit 0
-        echo "$tags" | sort -t- -k2 -n -r | tail -n +6 | while read -r old; do
-          echo "Removing $old"
-          gh release delete "$old" --yes --cleanup-tag
-        done

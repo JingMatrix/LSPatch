@@ -6,7 +6,7 @@ plugins {
 
 android {
     defaultConfig {
-        multiDexEnabled = false
+        multiDexEnabled = true
     }
 
     buildTypes {
@@ -45,4 +45,6 @@ dependencies {
     compileOnly("vector:stubs")
     implementation(projects.share.java)
     implementation(lspatch.hiddenapibypass)
+    val androidHome = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT")
+    compileOnly(files("$androidHome/platforms/android-34/android.jar"))
 }
