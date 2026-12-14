@@ -281,10 +281,35 @@ public final class ApkPatcher {
         }
     }
 
-    /** Repacks a split unchanged, dropping only the signatures that no longer apply to it. */
+    /**
+     * Repacks a split, dropping only the signatures that no longer apply to it.
+     *
+     * The one attribute that must not stay as the author wrote it is the version code when the
+     * caller overrode it: Android refuses a split set whose members disagree on it
+     * ({@code INSTALL_FAILED_INVALID_APK: version code X inconsistent with Y}), and the base apk
+     * already carries the override. So the split's manifest is rewritten with the same override
+     * and every other entry is linked through unchanged, exactly as without an override.
+     */
     private void packSplit(NestedZip srcZFile, ZFile dstZFile, int index, int total) throws IOException {
         logger.stage(Logger.Stage.PACKING_SPLIT, index, total);
         logger.i("Packing split apk...");
+        Integer versionCode = spec.manifestOverrides().versionCode;
+        if (versionCode != null) {
+            logger.i("Override versionCode: " + versionCode);
+            StoredEntry manifestEntry = Objects.requireNonNull(srcZFile.get(ANDROID_MANIFEST_XML));
+            ModificationProperty property = new ModificationProperty();
+            property.addManifestAttribute(new AttributeItem(NodeValue.Manifest.VERSION_CODE, versionCode));
+            ByteArrayOutputStream os = new ByteArrayOutputStream();
+            try (InputStream is = manifestEntry.open()) {
+                new ManifestEditor(is, os, property).processManifest();
+            } catch (IOException e) {
+                throw new PatchException("Error when modifying split manifest", e);
+            }
+            os.flush();
+            try (InputStream is = new ByteArrayInputStream(os.toByteArray())) {
+                dstZFile.add(ANDROID_MANIFEST_XML, is);
+            }
+        }
         for (StoredEntry entry : srcZFile.entries()) {
             String name = entry.getCentralDirectoryHeader().getName();
             if (dstZFile.get(name) != null) continue;
